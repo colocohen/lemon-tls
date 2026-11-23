@@ -247,6 +247,11 @@ function DTLSSession(options) {
                                                          : options.noTickets !== true,
     // No 0-RTT over DTLS here: early data has no DTLS record path.
     earlyData: false,
+    // useCookies over DTLS 1.3: the cookie goes in a HelloRetryRequest
+    // (RFC 9147 §5.1) — DTLS 1.2's HelloVerifyRequest is sent below, in
+    // deliverHandshakeMessage, and only to a client DTLS 1.3 is not
+    // negotiated with.
+    helloRetryCookie: isServer && options.useCookies === true,
     connectionId: connectionIdOption(options.connectionId, isServer),
   }));
 
@@ -394,6 +399,11 @@ function DTLSSession(options) {
     hvrCookie: null,       // cookie sent in HVR
     hvrDone: false,        // true after HVR exchange complete
   };
+
+  // Room for the ClientHello's body in one datagram, at the MTU now (the
+  // record header, 13 bytes, and the DTLS handshake header, 12): the TLS
+  // session builds the first ClientHello to fit it (send_client_hello).
+  tls.context.dtls_hello_room = function () { return ctx.mtu - 25; };
 
 
   // ============================================================
@@ -800,12 +810,17 @@ function DTLSSession(options) {
         if (e && item.join && e.list) e.list.push(e);
         let epoch = e ? e.epoch : item.epoch, contentType = e ? e.contentType : item.contentType;
         let payload = e ? e.payload : item.payload;
-        closeRec();
-        room(epoch, payload.length);
+        // Application data goes alone in its datagram. RFC 6347 §4.1.1 and
+        // RFC 9147 §4.3 allow several records per datagram, but libdatachannel
+        // and aiortc call SSL_read once per datagram: every further record
+        // stays queued in OpenSSL, so their SCTP falls one message behind per
+        // packed datagram and the data channel stalls.
+        let alone = contentType === CT.APPLICATION_DATA;
+        if (alone) endDatagram(); else { closeRec(); room(epoch, payload.length); }
         open(epoch, contentType, item.label);
         rec.parts.push(payload); rec.len += payload.length;
         if (e) rec.entries.push(e);
-        closeRec();
+        if (alone) endDatagram(); else closeRec();
       }
     }
     if (!failed) endDatagram();
@@ -1911,17 +1926,41 @@ function DTLSSession(options) {
       // has been negotiated yet, so a state-based test reads null and fails
       // OPEN. That matters because the two rules below are MUST-level and
       // version-specific.
+      //
+      // wire.parse_hello leaves the extensions as a list of {name, value};
+      // only session/message.js flattens them into fields such as
+      // `supported_versions`. Reading ch.supported_versions here read a
+      // field the parser never sets, so this was always false: a DTLS 1.3
+      // ClientHello with a non-empty legacy_cookie was taken, and with
+      // useCookies a DTLS 1.3 client was sent a HelloVerifyRequest.
       let offersDtls13 = false;
-      if (ch && Array.isArray(ch.supported_versions)) {
-        offersDtls13 = ch.supported_versions.indexOf(DTLS_VERSION.DTLS1_3) >= 0;
+      if (ch && Array.isArray(ch.extensions)) {
+        for (let i = 0; i < ch.extensions.length; i++) {
+          let e = ch.extensions[i];
+          if (e && e.name === 'SUPPORTED_VERSIONS' && Array.isArray(e.value)) {
+            offersDtls13 = e.value.indexOf(DTLS_VERSION.DTLS1_3) >= 0;
+            break;
+          }
+        }
       }
+
+      // Both rules below are about a DTLS 1.3 handshake, and this server
+      // takes DTLS 1.3 only when it offers it too. A DTLS 1.2-only server
+      // facing a dual-stack client is a DTLS 1.2 server: it may send a
+      // HelloVerifyRequest, and the client's answer then carries the cookie
+      // in legacy_cookie, as RFC 6347 has it (RFC 9147 §5.1: a dual-stack
+      // client "MUST, however, be prepared to interact with a DTLS 1.2
+      // server"). From the configuration, not from negotiated state, which
+      // is still empty here (the rule above).
+      let localVersions = tls.context.local_supported_versions || [];
+      let speaksDtls13 = offersDtls13 && localVersions.indexOf(DTLS_VERSION.DTLS1_3) >= 0;
 
       // RFC 9147 §5.3: "A DTLS 1.3-only client MUST set the legacy_cookie field
       // to zero length. If a DTLS 1.3 ClientHello is received with any other
       // value in this field, the server MUST abort the handshake with an
       // 'illegal_parameter' alert." DTLS 1.3 carries cookies in the `cookie`
       // EXTENSION; the legacy body field is vestigial and must stay empty.
-      if (offersDtls13 && ch && ch.dtls_cookie && ch.dtls_cookie.length > 0) {
+      if (speaksDtls13 && ch && ch.dtls_cookie && ch.dtls_cookie.length > 0) {
         fail(new Error(
           'DTLS 1.3 ClientHello carries a non-empty legacy_cookie (' +
           ch.dtls_cookie.length + ' bytes) — RFC 9147 §5.3 requires zero length'), 47);
@@ -1938,7 +1977,7 @@ function DTLSSession(options) {
       // one — reset the read cursor mid-handshake (or after it) and stalled
       // it without a word (D3). Later, a ClientHello goes the normal way:
       // in order, to the TLS state machine, which refuses it.
-      if (options.useCookies === true && !offersDtls13 && ctx.nextReadMsgSeq === 0) {
+      if (options.useCookies === true && !speaksDtls13 && ctx.nextReadMsgSeq === 0) {
 
       let incomingCookie = (ch && ch.dtls_cookie) ? ch.dtls_cookie : new Uint8Array(0);
 

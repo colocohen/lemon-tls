@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import * as PEM from 'cryptographic-formats/pem';
-import { parse_cert } from './session/x509.js';
+import { parse_cert, issued_by, signed_by, self_signed } from './session/x509.js';
 import * as keys from './session/keys.js';
 
 function looksLikePath(x) {
@@ -106,13 +106,44 @@ function dedupeDerArray(arr) {
   return out;
 }
 
+// The chain to send, completed from `ca` as OpenSSL completes it (its "auto
+// chain", what node:tls does): a `cert` that is its leaf alone goes out with
+// the issuers `ca` holds for it, each the one that signed the certificate
+// below it, up to a root (self-signed, sent too, as OpenSSL sends it) or to
+// where `ca` has no issuer. A `cert` that carries more than its leaf is the
+// caller's chain, sent as given; `autoChain: false` (OpenSSL's
+// SSL_MODE_NO_AUTO_CHAIN) keeps `ca` the trust store alone. Without it, a
+// server configured as for node:tls — the leaf in `cert`, its intermediate in
+// `ca` — sent the leaf only, and a client without that intermediate could
+// not verify it.
+const MAX_AUTO_CHAIN = 10;
+function completeChain(chainDer, ca, autoChain) {
+  if (autoChain === false || chainDer.length !== 1 || ca.length === 0) return { chain: chainDer, completed: false };
+  let pool = [];
+  for (let i = 0; i < ca.length; i++) { let c = parse_cert(ca[i]); if (c) pool.push({ der: ca[i], cert: c }); }
+  let out = chainDer.slice(), cur = parse_cert(chainDer[0]);
+  while (cur && out.length < MAX_AUTO_CHAIN && !self_signed(cur)) {
+    let next = null;
+    for (let i = 0; i < pool.length && next === null; i++) {
+      let p = pool[i];
+      if (out.some(function (d) { return u8eq(d, p.der); })) continue;
+      if (issued_by(cur, p.cert) && signed_by(cur, p.cert)) next = p;
+    }
+    if (next === null) break;
+    out.push(next.der);
+    cur = next.cert;
+  }
+  return { chain: out, completed: out.length > chainDer.length };
+}
+
 /**
  * createSecureContext(options)
  * key/cert/ca יכולים להיות: path | Buffer | Uint8Array | string(PEM)
  * מחזיר:
  *  - certificateChain: [{ cert: Uint8Array }, ...]  // leaf תחילה, אח"כ intermediates
  *  - privateKey: Uint8Array                          // PKCS#8 DER
- *  - ca: Uint8Array[]                                // Trust store (לא משולח ללקוח)
+ *  - ca: Uint8Array[]                                // Trust store; also completes a leaf-only `cert` (autoChain)
+ *  - chainCompleted: boolean                         // the chain was completed from `ca`
  *  - ocsp: Uint8Array|null
  *  - ticketKeys: Uint8Array|null
  *  - certObjs, keyObj (עזרי debug/לוגיקה)
@@ -205,8 +236,15 @@ function createSecureContext(options) {
   }
 
   // אימות בסיסי (מ-PFX המפתח והתעודה כבר נלקחו למעלה)
-  if (certBlocksDer.length === 0) throw new Error('createSecureContext: missing cert.');
-  if (!privateKey) throw new Error('createSecureContext: missing private key.');
+  //
+  // Neither is required: a client's context is often only its trust store
+  // — createSecureContext({ ca }), handed to tls.connect() as secureContext
+  // so the PEM is parsed once, not per connection — or nothing at all, and
+  // node:tls takes both. Requiring a certificate refused exactly that. Given
+  // one without the other is a mistake still refused here, clearly, rather
+  // than as a handshake failure later.
+  if (certBlocksDer.length > 0 && !privateKey) throw new Error('createSecureContext: missing private key.');
+  if (privateKey && certBlocksDer.length === 0) throw new Error('createSecureContext: missing cert.');
 
   // The key must be the certificate's — node:tls throws on this too
   // (KEY_VALUES_MISMATCH). Unchecked, a renewal that paired the new key with
@@ -234,7 +272,8 @@ function createSecureContext(options) {
   // אפשרות: ליצור מפתחי ברירת מחדל כאן אם תרצה
 
   // --- בניית שרשרת לשיגור ללקוח (leaf → intermediates) ---
-  let chainDer = dedupeDerArray(certBlocksDer);
+  let completion = completeChain(dedupeDerArray(certBlocksDer), ca, options.autoChain);
+  let chainDer = completion.chain;
   let certificateChain = [];
   for (let c=0;c<chainDer.length;c++) {
     certificateChain.push({ cert: chainDer[c] });
@@ -250,6 +289,7 @@ function createSecureContext(options) {
     certificateChain: certificateChain,  // [{ cert: DER(Uint8Array) }, ...]
     privateKey: privateKey,              // PKCS#8 DER (Uint8Array)
     ca: ca,                              // Trust store (DER)
+    chainCompleted: completion.completed, // certificateChain completed from `ca` (autoChain)
     caSkipped: caSkipped,                // PEM blocks of `ca` that did not decode: [{ label, line, code, detail }]
     ocsp: ocsp,                          // DER (אם הוגדר)
     ticketKeys: ticketKeys,              // Uint8Array (אם הוגדר)
@@ -266,6 +306,7 @@ function createSecureContext(options) {
     sigalgs: options.sigalgs || null,
     ecdhCurve: options.ecdhCurve || null,
     honorCipherOrder: !!options.honorCipherOrder,
+    allowPartialTrustChain: options.allowPartialTrustChain === true, // every `ca` certificate an anchor
 
     passphrase: options.passphrase ? String(options.passphrase) : null
   };

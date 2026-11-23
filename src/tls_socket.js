@@ -137,8 +137,10 @@ function TLSSocket(duplex, options){
       if (what === 'key')  return sc.privateKey || null;
       if (what === 'cert') {
         if (!sc.certificateChain || sc.certificateChain.length === 0) return null;
-        // The session takes a single cert/PEM here; hand it the leaf.
-        return sc.certificateChain[0].cert || sc.certificateChain[0];
+        // The whole chain, as PEM (the session reads cert as node:tls's
+        // `cert`). The leaf alone, as it was, dropped the intermediates: a
+        // client given a secureContext sent its leaf only.
+        return sc.certificateChain.map(function (c) { return PEM.encode(c.cert || c, 'CERTIFICATE'); }).join('');
       }
       return null;
     };
@@ -182,6 +184,8 @@ function TLSSocket(duplex, options){
         checkServerIdentity: options.checkServerIdentity,
         ALPNCallback: options.ALPNCallback || null,
         ca: options.ca || _sc('ca') || null,
+        allowPartialTrustChain: options.allowPartialTrustChain === true ||
+            !!(options.secureContext && options.secureContext.allowPartialTrustChain),
         sessionTickets: options.sessionTickets,
         maxHandshakeSize: options.maxHandshakeSize || 0,
         customExtensions: options.customExtensions || [],
@@ -347,7 +351,8 @@ function TLSSocket(duplex, options){
     // Node. SNICallback, when it answers, still replaces this per name.
     if (options.isServer) {
         if (options.key && options.cert) {
-            session.setKeyCert({ key: options.key, cert: options.cert, passphrase: options.passphrase });
+            session.setKeyCert({ key: options.key, cert: options.cert, passphrase: options.passphrase,
+                                ca: options.ca, autoChain: options.autoChain });
         } else if (options.secureContext) {
             session.setKeyCert(options.secureContext);
         }
@@ -1230,17 +1235,19 @@ function TLSSocket(duplex, options){
             // The peer is done sending: end our readable side, so 'end' is
             // emitted once what came before it is read.
             endReadable();
-            // Ours: TLS 1.2 answers at once (RFC 5246 §7.2.1: "respond with
-            // a close_notify alert of its own and close down the connection
-            // immediately"). TLS 1.3 does not — a close_notify closes the
-            // sender's side only, "This does not have any effect on its read
-            // side" (RFC 8446 §6.1, a change it calls out from earlier
-            // versions): with allowHalfOpen we go on writing, and send ours
-            // when we end(). Without it, the Duplex ends us now anyway — its
-            // automatic end() after 'end' — and _final sends it. Answering
-            // at once in TLS 1.3 cut off every response a server was still
-            // writing to a client that had merely finished sending.
-            if (session.getVersion() !== 0x0304 || !self.allowHalfOpen) sendCloseNotify();
+            // Ours: at once, unless allowHalfOpen. TLS 1.3 makes a close_notify
+            // close the sender's side only, "This does not have any effect on
+            // its read side" (RFC 8446 §6.1): with allowHalfOpen we go on
+            // writing, and send ours when we end(). Without it, the Duplex ends
+            // us now anyway — its automatic end() after 'end' — and _final
+            // sends it. Answering at once cut off every response a server was
+            // still writing to a client that had merely finished sending.
+            // TLS 1.2 is the same here, as node:tls (OpenSSL) has it: RFC 5246
+            // §7.2.1 asks for an answer "immediately", but an application that
+            // asked for half-open (an HTTP server finishing a response, a
+            // client that writes after the server's end()) loses what it still
+            // writes when that answer goes out on its behalf.
+            if (!self.allowHalfOpen) sendCloseNotify();
         }
         if (level === TLS_ALERT_LEVEL.FATAL) {
             // Both layers inert first (markTransportDead: the session goes
@@ -1638,24 +1645,8 @@ function TLSSocket(duplex, options){
             }
         }
 
-        // Emit keylog lines (SSLKEYLOGFILE compatible)
-        try {
-            let ts = session.getTrafficSecrets();
-            let clientRandom = Buffer.from(session.context.local_random || session.context.remote_random || []).toString('hex');
-            if (session.isServer) clientRandom = Buffer.from(session.context.remote_random || []).toString('hex');
-
-            if (session.getVersion() === 0x0304) {
-                // TLS 1.3 key log
-                let hs = session.getHandshakeSecrets();
-                if (hs.localSecret) self.emit('keylog', Buffer.from(`SERVER_HANDSHAKE_TRAFFIC_SECRET ${clientRandom} ${Buffer.from(session.isServer ? hs.localSecret : hs.remoteSecret).toString('hex')}\n`));
-                if (hs.remoteSecret) self.emit('keylog', Buffer.from(`CLIENT_HANDSHAKE_TRAFFIC_SECRET ${clientRandom} ${Buffer.from(session.isServer ? hs.remoteSecret : hs.localSecret).toString('hex')}\n`));
-                if (ts.localAppSecret) self.emit('keylog', Buffer.from(`SERVER_TRAFFIC_SECRET_0 ${clientRandom} ${Buffer.from(session.isServer ? ts.localAppSecret : ts.remoteAppSecret).toString('hex')}\n`));
-                if (ts.remoteAppSecret) self.emit('keylog', Buffer.from(`CLIENT_TRAFFIC_SECRET_0 ${clientRandom} ${Buffer.from(session.isServer ? ts.remoteAppSecret : ts.localAppSecret).toString('hex')}\n`));
-            } else {
-                // TLS 1.2 key log
-                if (ts.masterSecret) self.emit('keylog', Buffer.from(`CLIENT_RANDOM ${clientRandom} ${Buffer.from(ts.masterSecret).toString('hex')}\n`));
-            }
-        } catch(e) { /* keylog is best-effort */ }
+        // (keylog: the session emits each line as its secret is derived;
+        //  forwarded below, session.on('keylog').)
 
         // Flush any queued writes that arrived before the handshake completed.
         // Perf: cork the transport so all flushed fragments go out as a single TCP send.
@@ -1693,7 +1684,7 @@ function TLSSocket(duplex, options){
 
     // Forward session ticket event (Node.js compatible).
     // Also save the last session buffer so getSession() can return it (Node.js semantics).
-    let _lastSessionBuffer;  // undefined until first 'session' event (matches Node's getSession())
+    let _lastSessionBuffer;  // the last 'session' event's (Node's getSession(): see there)
     session.on('session', function(ticketData) {
         _lastSessionBuffer = Buffer.isBuffer(ticketData) ? ticketData : Buffer.from(ticketData);
         self.emit('session', ticketData);
@@ -2145,7 +2136,14 @@ function TLSSocket(duplex, options){
     /** Node.js compat: returns the serialized session as a Buffer, or null.
      *  Matches Node's TLSSocket.getSession() — the returned Buffer can be passed
      *  back as the `session` option on the next tls.connect() to resume. */
-    self.getSession = function(){ return _lastSessionBuffer; };
+    // TLS 1.3 before its first ticket: a session that does not resume, as
+    // node:tls's getSession() right after the handshake (the ticket comes
+    // after it); undefined before the handshake is done.
+    self.getSession = function(){
+        if (_lastSessionBuffer) return _lastSessionBuffer;
+        let s = session.getUnresumableSession();
+        return s ? Buffer.from(s) : undefined;
+    };
 
     /** Internal: returns the underlying TLSSession object (LemonTLS-specific).
      *  Used by compat.js and advanced consumers. Not part of the Node.js API. */
@@ -2196,9 +2194,10 @@ function TLSSocket(duplex, options){
         get: function(){
             // context.remote_sni is populated on the server from the client's SNI;
             // on the client side session.context.remote_sni will be null, so fall
-            // back to options.servername (the name we sent).
+            // back to the name we send: context.local_sni, which starts as
+            // options.servername and is what setServername changes.
             let name = null;
-            try { name = session.context && session.context.remote_sni; } catch {}
+            try { name = session.context && (session.context.remote_sni || (!session.isServer && session.context.local_sni)); } catch {}
             if (!name && options && options.servername) name = options.servername;
             return name || false;
         },
@@ -2223,14 +2222,25 @@ function TLSSocket(duplex, options){
         enumerable: true
     });
 
-    self.getPeerCertificate = function(){
+    self.getPeerCertificate = function(detailed){
         let chain = session.getPeerCertificate();
         if (!chain || chain.length === 0) return null;
         // Subject and issuer as objects keyed by RDN type ({ C, ST, L, O,
         // OU, CN }), as Node documents them — not the newline-separated text
         // X509Certificate hands back, which stopped tls.checkServerIdentity()
         // (it reads cert.subject.CN) from working against this method.
-        return certificateObject(chain[0].cert);
+        if (!detailed) return certificateObject(chain[0].cert);
+        // detailed: the chain through issuerCertificate, as node:tls links
+        // it — what the peer sent, then the issuers above it our trust
+        // anchors hold, up to a root, whose issuerCertificate is itself.
+        let ders = chain.map(function (e) { return e.cert; })
+                        .concat(session.getPeerIssuerChain().map(function (e) { return e.cert; }));
+        let objs = ders.map(function (d) { return certificateObject(d); });
+        for (let i = 0; i < objs.length; i++) {
+            if (i + 1 < objs.length) objs[i].issuerCertificate = objs[i + 1];
+            else if (JSON.stringify(objs[i].subject) === JSON.stringify(objs[i].issuer)) objs[i].issuerCertificate = objs[i];
+        }
+        return objs[0];
     };
 
     /** Node-compat: return the peer's leaf cert as a native X509Certificate

@@ -54,7 +54,13 @@ function parseCiphers(str) {
   var out = [], removed = [];
   var tokens = splitList(str);
   for (var i = 0; i < tokens.length; i++) {
-    var t = tokens[i], neg = t[0] === '!' || t[0] === '-';
+    // An OpenSSL directive (@SECLEVEL=n, @STRENGTH) may close a token,
+    // "ALL@SECLEVEL=0", or stand alone; it orders or filters by strength,
+    // which this library's short list has no use for: dropped. Left on, the
+    // token was a name nothing matched — "no cipher match".
+    var t = tokens[i].split('@')[0];
+    if (t === '') continue;
+    var neg = t[0] === '!' || t[0] === '-';
     if (neg || t[0] === '+') t = t.slice(1);
     var u = t.toUpperCase(), codes;
     if (u === 'DEFAULT' || u === 'HIGH' || u === 'ALL') codes = all;

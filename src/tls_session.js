@@ -231,13 +231,18 @@ function _trustStore(anchors) {
 // validity error of the first that issued it but is outside its window, or
 // null when none issued it. One that is the issuer by name (and key
 // identifier) but whose key did not make the signature sets seen.badSignature.
-function _anchorIssuer(current, candidates, now, path, seen) {
+// Without partialChain an anchor that is not self-signed (an intermediate
+// in `ca`) ends nothing: it is returned as { via: a }, the path goes on
+// above it (see verify_cert_chain).
+function _anchorIssuer(current, candidates, now, path, seen, partialChain, usedAnchors) {
   let expired = null;
   for (const a of candidates) {
+    if (usedAnchors.has(a)) continue;            // cycle guard
     if (!issued_by(current, a)) continue;
     if (!signed_by(current, a)) { seen.badSignature = true; continue; }
     if (!valid_at(a, now)) { if (!expired) expired = { ok: false, error: validity_error(a, now) }; continue; }
     path.push(a);
+    if (!partialChain && !self_signed(a)) { usedAnchors.add(a); return { via: a }; }
     return true;
   }
   return expired;
@@ -284,8 +289,18 @@ function _anchorIssuer(current, candidates, now, path, seen) {
  *
  * The certificates are read by cryptographic-formats (session/x509.js's
  * parse_cert); `leaf`, when given, is the leaf already read.
+ *
+ * What ends the path, as OpenSSL decides it: a self-signed anchor (a root
+ * in `ca` or the default store). An anchor that is not — an intermediate,
+ * or the leaf itself, in `ca` — is taken as a certificate of the path, and
+ * its issuer is looked for in turn; with none, UNABLE_TO_GET_ISSUER_CERT
+ * (UNABLE_TO_VERIFY_LEAF_SIGNATURE for the leaf). `partialChain` (node:tls's
+ * allowPartialTrustChain, OpenSSL's X509_V_FLAG_PARTIAL_CHAIN): every
+ * certificate in `ca` is an anchor, whatever signed it. It was always that
+ * here — putting an intermediate in `ca` to complete a chain trusted all it
+ * signed, where node:tls refuses.
  */
-function verify_cert_chain(chainDer, anchors, now, purpose, leaf) {
+function verify_cert_chain(chainDer, anchors, now, purpose, leaf, partialChain) {
   if (!chainDer || chainDer.length === 0) return { ok: false, error: 'NO_PEER_CERTIFICATE' };
   now = now || new Date();
 
@@ -304,6 +319,8 @@ function verify_cert_chain(chainDer, anchors, now, purpose, leaf) {
 
   let current = leaf;
   const used = new Set();
+  const usedAnchors = new Set();
+  let fromStore = false;                       // current came from the anchors (not the peer)
   const path = [leaf];
   // The path found, to its anchor: what each certificate in it may do
   // (session/x509.js — basicConstraints, keyUsage, extKeyUsage, name
@@ -320,15 +337,20 @@ function verify_cert_chain(chainDer, anchors, now, purpose, leaf) {
     // Only anchors whose subject is the name in question can match (the
     // same certificate has the same subject; an issuer's subject is the
     // issuer name) — a lookup, where every anchor was tried in turn.
-    for (const a of store.named(current.subjectKey)) if (_sameCert(current, a)) return depth === 0 ? { ok: true, depth: 0 } : done(depth);
+    for (const a of store.named(current.subjectKey)) {
+      if (!_sameCert(current, a)) continue;
+      if (!partialChain && !self_signed(a)) { fromStore = true; break; }   // in the path, not its end
+      return depth === 0 ? { ok: true, depth: 0 } : done(depth);
+    }
 
     // A candidate outside its validity window does not end the search:
     // another may issue the same certificate (a renewed intermediate, or
     // CA, of the same name and key — OpenSSL takes the valid one). Its
     // error is the answer only when no valid issuer is found.
     let expired = null, seen = { badSignature: false };
-    let r = _anchorIssuer(current, store.named(current.issuerKey), now, path, seen);
+    let r = _anchorIssuer(current, store.named(current.issuerKey), now, path, seen, partialChain, usedAnchors);
     if (r === true) return done(depth + 1);
+    if (r && r.via) { current = r.via; fromStore = true; continue; }
     if (r) expired = r;
 
     let next = null;
@@ -338,7 +360,7 @@ function verify_cert_chain(chainDer, anchors, now, purpose, leaf) {
       if (!issued_by(current, cand)) continue;
       if (!signed_by(current, cand)) { seen.badSignature = true; continue; }
       if (!valid_at(cand, now)) { if (!expired) expired = { ok: false, error: validity_error(cand, now) }; continue; }
-      used.add(i); next = cand; path.push(cand); break;
+      used.add(i); next = cand; path.push(cand); fromStore = false; break;
     }
     // (The anchors are looked up by name_key, which is equal exactly when
     // the names match: an anchor not in the index cannot be the issuer. A
@@ -356,7 +378,7 @@ function verify_cert_chain(chainDer, anchors, now, purpose, leaf) {
       let selfSigned = self_signed(current);
       return { ok: false, error: depth === 0
         ? (selfSigned ? 'DEPTH_ZERO_SELF_SIGNED_CERT' : 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')
-        : (selfSigned ? 'SELF_SIGNED_CERT_IN_CHAIN' : 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY') };
+        : (selfSigned ? 'SELF_SIGNED_CERT_IN_CHAIN' : fromStore ? 'UNABLE_TO_GET_ISSUER_CERT' : 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY') };
     }
     current = next;
   }
@@ -421,8 +443,15 @@ function TLSSession(options){
 
   let context = {
     state: 'new', //new | negotiating | ...
+    local_closed: false, // our close_notify is out: we send nothing more, we still read
     isServer: !!options.isServer,
     rejectUnauthorized: options.rejectUnauthorized !== false, // default true
+    // Server, with requestCert: a client that sends no certificate fails the
+    // handshake (OpenSSL's SSL_VERIFY_FAIL_IF_NO_PEER_CERT). Apart from
+    // rejectUnauthorized — what to do with one that does not verify — for a
+    // caller that decides that itself (node:tls's own JS does); by default
+    // the same as it, as it always was.
+    requireCert: options.requireCert !== undefined ? !!options.requireCert : options.rejectUnauthorized !== false,
     // Node parity: replaces the default RFC 6125 identity check. Returns
     // undefined to accept, an Error to reject. See validatePeerCertificate().
     checkServerIdentity: typeof options.checkServerIdentity === 'function'
@@ -441,6 +470,9 @@ function TLSSession(options){
     // ALPNProtocols — compat.js rejects passing both, as Node does.
     ALPNCallback: typeof options.ALPNCallback === 'function' ? options.ALPNCallback : null,
     ca: options.ca || null, // CA certificates (PEM strings or Buffers)
+    // Every certificate in `ca` an anchor, not only roots (node:tls's
+    // allowPartialTrustChain; verify_cert_chain).
+    allowPartialTrustChain: options.allowPartialTrustChain === true,
 
     SNICallback: options.SNICallback || null,
     ticketKeys: options.ticketKeys || null, // 48 bytes: [0:16]=key_name, [16:48]=AES-256-GCM key
@@ -730,6 +762,7 @@ function TLSSession(options){
     // accepted this, but nothing forwarded it here, so an encrypted client key
     // threw on parse no matter what the caller passed.
     clientKeyPassphrase: options.passphrase || null,
+    autoChain: options.autoChain !== false,   // the chain completed from `ca` (secure_context.js)
     certificateRequested: false,              // client: server sent CertificateRequest?
     certificateRequestSent: false,            // server: we sent CertificateRequest?
     certificateRequestContext: null,
@@ -744,6 +777,14 @@ function TLSSession(options){
     hrr_version: null,
     hrr_group: null,
     hrr_sent_group: null,   // server: the group its HelloRetryRequest asked for
+    // Server: ask every TLS 1.3 / DTLS 1.3 client for a cookie with a
+    // HelloRetryRequest (RFC 8446 §4.2.2), the client's proof that it is at
+    // the address it claims (RFC 9147 §5.1: DTLS 1.3's return-routability
+    // check, where DTLS 1.2 had the HelloVerifyRequest). DTLSSession sets
+    // it from useCookies. The cookie sent, which the second ClientHello
+    // must echo.
+    hrr_cookie_wanted: options.helloRetryCookie === true,
+    hrr_sent_cookie: null,
     hrr_cipher: null,
 
     // DTLS cookie (set by DTLSSession via set_context)
@@ -906,6 +947,27 @@ function TLSSession(options){
   // Introducing is_tls13_wire there and leaving a second copy of the same test
   // here would have recreated exactly the drift it was added to remove.
   function is13() { return wire.is_tls13_wire(context.selected_version); }
+
+  // The trust anchors: explicit `ca` first, then the platform store (with
+  // useDefaultCA). For the chain's verification, and what completes the
+  // peer's chain in getPeerIssuerChain.
+  function trust_anchors() {
+    let anchors = context.ca;
+    if ((anchors == null || (Array.isArray(anchors) && anchors.length === 0)) &&
+        context.useDefaultCA && context.defaultCA) {
+      let roots = context.defaultCA();
+      if (roots && roots.length > 0) anchors = roots;
+    }
+    return anchors;
+  }
+
+  // A certificate chain as the session holds it: null when there is none.
+  // A context built from `ca` alone (createSecureContext({ ca })) carries an
+  // empty chain, which must mean "no certificate" — kept as [], it passed the
+  // `=== null` checks and an empty Certificate message went out.
+  function chainOrNull(chain) {
+    return (chain && chain.length > 0) ? chain : null;
+  }
   // A version list with TLS 1.3 or DTLS 1.3 in it. One test: written out
   // by hand in a dozen places, two of them (the ECH backend's) knew TLS 1.3
   // only, so over DTLS a backend never confirmed ECH (BoGo
@@ -2005,8 +2067,17 @@ function TLSSession(options){
   // after every one, in DTLS 1.3, where the cookie always asks for one. A
   // type twice is refused when the hello is parsed (§4.2), so sorted by type
   // they compare one to one.
+  //
+  // encrypted_client_hello as well (RFC 9849 §6.1.5): a client offering
+  // ECH encrypts its inner hello again for the second ClientHello, so the
+  // outer extension changes, and a server that does not take that ECH
+  // (another config, or none) sees exactly that. Compared, every such
+  // client was refused after a HelloRetryRequest — and wolfSSL, which
+  // makes its GREASE ECH anew for the second hello, after every one (with
+  // ECH accepted, the inner hellos are the ones compared, and an inner
+  // hello's ECH is the fixed one-byte marker).
   const CH2_MAY_CHANGE = {};
-  for (const t of [wire.TLS_EXT.KEY_SHARE, wire.TLS_EXT.COOKIE, wire.TLS_EXT.EARLY_DATA, wire.TLS_EXT.PRE_SHARED_KEY, wire.TLS_EXT.PADDING]) CH2_MAY_CHANGE[t] = 1;
+  for (const t of [wire.TLS_EXT.KEY_SHARE, wire.TLS_EXT.COOKIE, wire.TLS_EXT.EARLY_DATA, wire.TLS_EXT.PRE_SHARED_KEY, wire.TLS_EXT.PADDING, EXT_ECH]) CH2_MAY_CHANGE[t] = 1;
   function ch_shape(m) {
     return {
       suites: (m.cipher_suites || []).join(','),
@@ -2772,9 +2843,11 @@ function TLSSession(options){
       let clientCertPresent = !!(context.remote_cert_chain && context.remote_cert_chain.length > 0);
       // (a) required-but-absent: certificate_required is TLS 1.3's (RFC
       // 8446 §4.4.2.4); TLS 1.2 says handshake_failure (RFC 5246 §7.4.6).
-      if (context.requestCert && context.rejectUnauthorized && !clientCertPresent) {
+      // node:tls's code for it (OpenSSL's "peer did not return a certificate").
+      if (context.requestCert && context.requireCert && !clientCertPresent) {
         return { alert: is13() ? wire.TLS_ALERT.CERTIFICATE_REQUIRED : wire.TLS_ALERT.HANDSHAKE_FAILURE,
-                 reason: 'Client certificate was required but none was provided' };
+                 reason: 'Client certificate was required but none was provided',
+                 code: 'ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE' };
       }
       // (b) present-but-unproved.
       if (clientCertPresent && context.peerSignatureVerified !== true) {
@@ -3908,7 +3981,7 @@ function TLSSession(options){
           if (!err && creds) {
             // Direct assignment, not set_context: these are inputs seeded
             // ahead of the loop, not a reason to run it.
-            context.local_cert_chain  = creds.certificateChain;
+            context.local_cert_chain  = chainOrNull(creds.certificateChain);
             context.cert_private_key  = creds.privateKey;
             context.local_cert_alternates = creds.alternates || null;
 
@@ -3922,6 +3995,15 @@ function TLSSession(options){
             //   Asynchronously — that set_context has already run and stopped
             //   at the closed gate. Nothing else will run the loop, so it has
             //   to be nudged.
+            if (!sniSync) set_context({ run_loop: true });
+            return;
+          }
+
+          // No context for this name, and no error: the default certificate,
+          // as node:tls takes cb(null, undefined) — the server's own context
+          // (addContext's servers answer so for a name they do not know).
+          // It refused the connection instead.
+          if (!err && context.local_cert_chain !== null) {
             if (!sniSync) set_context({ run_loop: true });
             return;
           }
@@ -4028,6 +4110,23 @@ function TLSSession(options){
           fatalAlert(wire.TLS_ALERT.ILLEGAL_PARAMETER,
             'Second ClientHello does not carry (only) a key share for group 0x' +
             (context.hrr_sent_group >>> 0).toString(16) + ', which the HelloRetryRequest asked for');
+          return;
+        }
+      }
+
+      // The second ClientHello, after a HelloRetryRequest that carried a
+      // cookie: it echoes it (RFC 8446 §4.2.2 — "the client MUST copy the
+      // contents of the extension received in the HelloRetryRequest into a
+      // 'cookie' extension in the new ClientHello"). Without it, the client
+      // has not shown it got our retry at its address — which is what the
+      // cookie is there to prove.
+      if (context.isServer && message.type === 'client_hello' && context.client_hellos_received === 2 &&
+          context.hrr_sent_cookie) {
+        let ck = message.cookie instanceof Uint8Array ? message.cookie : null;
+        if (!ck || !timingSafeEqualU8(ck, context.hrr_sent_cookie)) {
+          fatalAlert(wire.TLS_ALERT.ILLEGAL_PARAMETER,
+            ck ? 'Second ClientHello carries another cookie than the HelloRetryRequest sent'
+               : 'Second ClientHello does not echo the HelloRetryRequest cookie');
           return;
         }
       }
@@ -4671,7 +4770,8 @@ function TLSSession(options){
         ev.emit('keyUpdate', { direction: 'receive', secret: newRemoteSecret, answer: answer });
 
         // If peer requested us to update too
-        if(message.request_update === 1){
+        // (Not after our close_notify: nothing more of ours goes out.)
+        if(message.request_update === 1 && !context.local_closed){
           // Ours, under the key it replaces — then the new secret (as in
           // requestKeyUpdate).
           let ku_data = build_tls_message({ type: 'key_update', request_update: 0 });
@@ -4746,6 +4846,20 @@ function TLSSession(options){
       // answering asynchronously, a CertificateStatus read.
       if('run_loop' in options){
         has_changed=true;
+      }
+
+      // The client's server name (setServername). It is sent in the
+      // ClientHello and is the name the certificate is checked against, so it
+      // is taken only until the ClientHello is built (ch1_key_shares is set
+      // there): after that, a new name would have the certificate checked
+      // against a name the server was never sent. There was no branch for it
+      // at all, so setServername did nothing.
+      if('local_sni' in options){
+        let sni = options.local_sni != null ? String(options.local_sni) : null;
+        if(context.isServer==false && context.ch1_key_shares===null && sni!==context.local_sni){
+          context.local_sni=sni;
+          has_changed=true;
+        }
       }
 
       if('local_supported_versions' in options){
@@ -5108,7 +5222,7 @@ function TLSSession(options){
 
 
       if('local_cert_chain' in options){
-        if(context.local_cert_chain==null && options.local_cert_chain!==null){
+        if(context.local_cert_chain==null && chainOrNull(options.local_cert_chain)!==null){
           context.local_cert_chain=options.local_cert_chain;
           has_changed=true;
         }
@@ -5877,9 +5991,15 @@ function TLSSession(options){
         let hrrGroupNow = pending('selected_group');
         let hrrCipherNow = pending('selected_cipher_suite');
 
+        // A retry for the group (the client sent no share for the one
+        // chosen), or for the cookie alone: then the client's share stands,
+        // and the retry names no group (RFC 8446 §4.1.4 — a key_share in it
+        // would ask for the share the client already sent).
+        let hrrNeedsGroup = hrrGroupNow !== null && !(hrrGroupNow in context.remote_key_groups);
+        let hrrNeedsCookie = context.hrr_cookie_wanted === true;
         if(context.hello_sent==false && !context.helloRetried && hrrIs13 &&
            hrrGroupNow !== null && hrrCipherNow !== null &&
-           !(hrrGroupNow in context.remote_key_groups)){
+           (hrrNeedsGroup || hrrNeedsCookie)){
 
           context.helloRetried = true;
 
@@ -5894,7 +6014,15 @@ function TLSSession(options){
 
           // Build and send HRR (it's a ServerHello with magic random)
           // What the second ClientHello must answer with (checked when it comes).
-          context.hrr_sent_group = hrrGroupNow;
+          context.hrr_sent_group = hrrNeedsGroup ? hrrGroupNow : null;
+          // Over DTLS 1.3 every retry carries a cookie, asked for or not: it
+          // costs 36 bytes and no round trip, and a client may need it to
+          // answer at all — wolfSSL's, whose first hello had no share because
+          // the share would not fit one datagram, leaves the share out of its
+          // second hello too unless the retry has a cookie, and the handshake
+          // stops there.
+          let cookieInRetry = hrrNeedsCookie || hrrVersionNow === wire.DTLS_VERSION.DTLS1_3;
+          context.hrr_sent_cookie = cookieInRetry ? random_bytes_sync(32) : null;
           let hrr_body = wire.build_hello_retry_request({
             cipher_suite: hrrCipherNow,
             // The version chosen in THIS pass (hrrVersionNow, above): it is
@@ -5905,7 +6033,8 @@ function TLSSession(options){
             // checks (this one does, RFC 8446 §4.1.4) refused the ServerHello
             // that followed.
             selected_version: hrrVersionNow,
-            selected_group: hrrGroupNow,
+            selected_group: hrrNeedsGroup ? hrrGroupNow : null,
+            cookie: context.hrr_sent_cookie || undefined,
             // A HelloRetryRequest is a ServerHello (RFC 8446 §4.1.4): the
             // same legacy_session_id_echo rule — empty over DTLS 1.3. It
             // echoed the client's here while the ServerHello did not.
@@ -5963,8 +6092,13 @@ function TLSSession(options){
           if(context.selected_version!==null && context.selected_cipher_suite!==null && context.selected_session_id!==null){
             if((is13())){
               if(context.selected_group in context.local_key_groups==true && context.local_key_groups[context.selected_group].public_key!==null){
-                // After HRR, don't send ServerHello until CH2 provides the requested key_share
-                if (!context.helloRetried || (context.selected_group in context.remote_key_groups)) {
+                // After HRR, don't send ServerHello until CH2 has come (and
+                // provides the requested key_share). The share alone does not
+                // tell: after a retry for the cookie alone, the first hello's
+                // share is already there, and the ServerHello went out in the
+                // very pass that sent the retry, built from the first hello.
+                if (!context.helloRetried ||
+                    (context.client_hellos_received >= 2 && context.selected_group in context.remote_key_groups)) {
                   can_send_hello=true;
                 }
               }
@@ -6433,8 +6567,15 @@ function TLSSession(options){
       // external PSKs only, and a client with none it knows: handshake_failure.
       // It stopped here, with no Certificate and no alert, until the client
       // gave up.
+      //
+      // In TLS 1.3 the alert waits for the handshake keys: the client reads
+      // everything after the ServerHello under them. The ServerHello goes out
+      // in the same pass that derives them, but they are set only at its end
+      // (params_to_set), so the alert went in cleartext and the client saw a
+      // bad record type instead of handshake_failure.
       if (context.isServer && context.hello_sent && !context.cert_sent && context.local_cert_chain === null &&
-          !context.psk_accepted && !context.tls12_abbreviated && !context.sni_pending) {
+          !context.psk_accepted && !context.tls12_abbreviated && !context.sni_pending &&
+          (!is13() || context.local_handshake_traffic_secret !== null)) {
         fatalAlert(wire.TLS_ALERT.HANDSHAKE_FAILURE, 'No certificate to present, and no PSK in common with the client');
         return;
       }
@@ -6578,7 +6719,7 @@ function TLSSession(options){
               // client's options never fill — so a TLS 1.2 client sent an
               // empty Certificate whatever it was given.
               if ((!context.local_cert_chain || context.local_cert_chain.length === 0) && context.clientCert && context.clientKey) {
-                let cc = { key: context.clientKey, cert: context.clientCert };
+                let cc = { key: context.clientKey, cert: context.clientCert, ca: context.ca, autoChain: context.autoChain };
                 if (context.clientKeyPassphrase) cc.passphrase = context.clientKeyPassphrase;
                 let ccCtx;
                 // A key that is not the certificate's (or unreadable): the
@@ -6884,7 +7025,7 @@ function TLSSession(options){
           // Send client certificate
           // Only include passphrase when there is one — node:crypto treats an
           // explicit null as an error rather than as "no passphrase".
-          let certOpts = { key: context.clientKey, cert: context.clientCert };
+          let certOpts = { key: context.clientKey, cert: context.clientCert, ca: context.ca, autoChain: context.autoChain };
           if (context.clientKeyPassphrase) certOpts.passphrase = context.clientKeyPassphrase;
           let certCtx;
           try { certCtx = createSecureContext(certOpts); }
@@ -7031,7 +7172,7 @@ function TLSSession(options){
             // it is not sent for a client that has not authenticated.
             if (context.isServer && !context.tls12_abbreviated) {
               let authFail = authentication_failure();
-              if (authFail) { fatalAlert(authFail.alert, authFail.reason); return; }
+              if (authFail) { fatalAlert(authFail.alert, authFail.reason, authFail.code); return; }
             }
 
             let finishedHashName = negotiated_hash();
@@ -7283,7 +7424,7 @@ function TLSSession(options){
         // transition it guards, not the event that usually satisfies it.
 
         let authFail = authentication_failure();
-        if (authFail) { fatalAlert(authFail.alert, authFail.reason); return; }
+        if (authFail) { fatalAlert(authFail.alert, authFail.reason, authFail.code); return; }
 
         // ECH rejected (RFC 9849 §6.1.6): "If both authentication and the
         // handshake complete successfully, the client [...] then abort[s] the
@@ -7520,12 +7661,7 @@ function TLSSession(options){
       // a plain-TLS caller who configured nothing got a connection that
       // reported itself verified and was not. Node has always fallen back to
       // its bundled roots; now so do we.
-      let anchors = context.ca;
-      if ((anchors == null || (Array.isArray(anchors) && anchors.length === 0)) &&
-          context.useDefaultCA && context.defaultCA) {
-        let roots = context.defaultCA();
-        if (roots && roots.length > 0) anchors = roots;
-      }
+      let anchors = trust_anchors();
 
       // No anchors (useDefaultCA: false, and no `ca`): nothing to chain to,
       // so not authorized — node:tls's answer. It was authorized, with a
@@ -7541,7 +7677,8 @@ function TLSSession(options){
         return;
       }
 
-      let chainResult = verify_cert_chain(context.remote_cert_chain, anchors, now, context.isServer ? 'client' : 'server', cert);
+      let chainResult = verify_cert_chain(context.remote_cert_chain, anchors, now, context.isServer ? 'client' : 'server', cert,
+                                          context.allowPartialTrustChain);
       if (!chainResult.ok) {
         context.authorizationError = chainResult.error;
         context.peerAuthorized = false;
@@ -7577,6 +7714,12 @@ function TLSSession(options){
     // arose. `fatalAlert` has its own early return for the same reason; this
     // covers the warning-level paths too.
     if (context.state === 'error' || context.state === 'closed') return;
+    // After our close_notify nothing more of ours goes out (RFC 8446 §6.1);
+    // a fatal error found in what the peer still sends ends the session.
+    if (context.local_closed) {
+      if (level === 2) context.state = 'error';
+      return;
+    }
 
     let alertData = new Uint8Array([level, description]);
 
@@ -7631,8 +7774,17 @@ function TLSSession(options){
       context.state = 'closed';
       return;
     }
+    if (context.local_closed) return;
     sendAlert(1, 0);
-    context.state = 'closed';
+    // Connected: close_notify closes our sending side only. "Each party MUST
+    // send a close_notify alert before closing its write side ... This does
+    // not have any effect on its read side" (RFC 8446 §6.1): what the peer
+    // still sends — data, its own close_notify, a ticket, a KeyUpdate — is
+    // read. 'closed' dropped all of it: a server that answered and end()ed
+    // lost the request body a half-open client sent after.
+    // Before the handshake is done there is nothing to read: closed.
+    if (context.state === 'connected') context.local_closed = true;
+    else context.state = 'closed';
   }
 
 
@@ -7641,15 +7793,22 @@ function TLSSession(options){
   // offered — an external PSK with no TLS 1.3 — or anything else) is this
   // session's 'error', as anything later is: thrown from a timer, it took
   // the process down. Nothing was sent, so there is no alert to send.
+  //
+  // setImmediate, not setTimeout(…, 0): both run after the code that created
+  // the session has finished, but Node holds a 0 ms timer for at least 1 ms,
+  // and that millisecond was a quarter of a local handshake.
   if(context.isServer==false){
-    setTimeout(function(){
+    setImmediate(function(){
       if (context.state === 'closed' || context.state === 'error') return;
-      try { send_client_hello(); }
+      try { send_client_hello(false); }
       catch (e) { context.state = 'error'; ev.emit('error', e instanceof Error ? e : new Error(String(e))); }
-    },0);
+    });
   }
 
-  function send_client_hello(){
+  // classicalOnly: the DTLS first ClientHello did not fit in one datagram
+  // with the post-quantum share — built again with the classical share
+  // alone (see the end of this function).
+  function send_client_hello(classicalOnly){
 
     if(context.local_random==null){
       context.local_random=random_bytes_sync(32);
@@ -7693,6 +7852,7 @@ function TLSSession(options){
       let g = context.local_supported_groups[gi];
       if (!is_supported_group(g)) continue;
       if (!offers13 && is_kem_group(g)) continue;   // not in a 1.2-only hello (see above)
+      if (classicalOnly && is_kem_group(g)) continue;
       let kp = ecdh_generate_keypair(g);
       if (!kp) continue;
       initialGroup = g;
@@ -7962,6 +8122,25 @@ function TLSSession(options){
     if (echSplit) {
       onWire = ech_outer_hello(message_data, echSplit, false);
       context.ech.outer_ch1 = onWire;
+    }
+
+    // DTLS: the first ClientHello in ONE datagram. A server that keeps no
+    // state until the client has answered its cookie — wolfSSL's, every
+    // one by default — cannot gather the fragments of a first ClientHello,
+    // and drops it ("The first/unverified ClientHello MUST be
+    // unfragmented"): with an X25519MLKEM768 share (1,216 bytes) at the
+    // default MTU of 1,200, such a server never answered. Then the hello
+    // goes with the classical share alone, the post-quantum group still
+    // first in supported_groups: a server that wants it asks for it with a
+    // HelloRetryRequest — the round trip a cookie costs such a server
+    // anyway — and one content with X25519 answers at once. wolfSSL's own
+    // client sends an empty key_share in this case, which costs that round
+    // trip with every server. A hello that fits keeps every share: one
+    // round trip, post-quantum, as before.
+    if (!classicalOnly && extraKeyShares && is_kem_group(initialGroup) &&
+        typeof context.dtls_hello_room === 'function' && onWire.length - 4 > context.dtls_hello_room()) {
+      delete context.local_key_groups[initialGroup];
+      return send_client_hello(true);
     }
 
     // Client side: our own ClientHello is what a server fingerprints us by.
@@ -8473,7 +8652,7 @@ function TLSSession(options){
      * was sent.
      */
     sendTicket: function(){
-      if (!context.isServer || context.state !== 'connected' || !is13() ||
+      if (!context.isServer || context.state !== 'connected' || context.local_closed || !is13() ||
           !context.sessionTickets || !context.resumption_master_secret) return false;
       if (context.ticket_nonce_counter > 255) return false;   // a one-byte nonce
       issue_ticket_13();
@@ -8563,9 +8742,50 @@ function TLSSession(options){
       return context.psk_identity ? new Uint8Array(context.psk_identity) : null;
     },
 
+    /** TLS 1.3, before a ticket has come: the session as it stands — no
+     *  ticket, no PSK — as node:tls's getSession() gives one right after
+     *  the handshake: a session, not one to resume (offered back, it is not
+     *  usable, and a full handshake follows). null before the handshake is
+     *  done, or on TLS 1.2 (whose session is the resumable one). */
+    getUnresumableSession: function(){
+      if (context.state !== 'connected' || !is13()) return null;
+      return encode_client_session({
+        v: 13,
+        version: context.selected_version,
+        cipher: context.selected_cipher_suite,
+        sni: context.local_sni || null,
+        alpn: context.selected_alpn || null,
+        created: Date.now(),
+      });
+    },
+
     /** Returns the remote certificate chain, or null. */
     getPeerCertificate: function(){
       return context.remote_cert_chain || context.resumed_peer_chain || null;
+    },
+
+    /** The issuers above the peer's chain that our trust anchors hold:
+     *  [{ cert }] from the issuer of its last certificate up to a root —
+     *  what node:tls adds from the context's store to
+     *  getPeerCertificate(true)'s issuerCertificate links. [] when the
+     *  chain ends in a root, or no anchor issued it. */
+    getPeerIssuerChain: function(){
+      let chain = context.remote_cert_chain || context.resumed_peer_chain;
+      if (!chain || chain.length === 0) return [];
+      let anchors = trust_anchors();
+      if (anchors == null) return [];
+      let store = _trustStore(anchors), out = [];
+      let cur = _cert(chain[chain.length - 1].cert || chain[chain.length - 1]);
+      while (cur && !self_signed(cur) && out.length < MAX_CHAIN_DEPTH) {
+        let next = null;
+        for (const a of store.named(cur.issuerKey)) {
+          if (issued_by(cur, a) && signed_by(cur, a) && out.indexOf(a) < 0) { next = a; break; }
+        }
+        if (!next) break;
+        out.push(next);
+        cur = next;
+      }
+      return out.map(function (x) { return { cert: new Uint8Array(x.raw) }; });
     },
 
     /** Returns our own certificate chain — the one this connection presents
@@ -8600,7 +8820,7 @@ function TLSSession(options){
         if ((!ctxOrOpts.key || !ctxOrOpts.cert) && ctxOrOpts.pfx == null) return;
         sc = createSecureContext(ctxOrOpts);
       }
-      if (sc.certificateChain) context.local_cert_chain = sc.certificateChain;
+      if (chainOrNull(sc.certificateChain)) context.local_cert_chain = sc.certificateChain;
       if (sc.privateKey)       context.cert_private_key = sc.privateKey;
       context.local_cert_alternates = sc.alternates || null;
     },
@@ -8824,7 +9044,7 @@ function TLSSession(options){
 
     /** Request a TLS 1.3 Key Update. requestPeer=true means ask the other side to update too. */
     requestKeyUpdate: function(requestPeer){
-      if (context.state !== 'connected' || (context.selected_version !== wire.TLS_VERSION.TLS1_3 && context.selected_version !== wire.DTLS_VERSION.DTLS1_3)) return;
+      if (context.state !== 'connected' || context.local_closed || (context.selected_version !== wire.TLS_VERSION.TLS1_3 && context.selected_version !== wire.DTLS_VERSION.DTLS1_3)) return;
       let hashName = negotiated_hash();
       let hashLen = getHashLen(hashName);
 

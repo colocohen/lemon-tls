@@ -2156,15 +2156,43 @@ function local_alert_error(desc, message, code) {
   return err;
 }
 
+// A received alert as OpenSSL names it (its reason, SSL_AD_REASON_OFFSET +
+// the alert): what node:tls makes the error's code of — ERR_SSL_ and the
+// reason upper-cased, spaces to underscores ('ssl/tls alert handshake
+// failure' → ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE).
+const PEER_ALERT_REASON = {
+  10: 'ssl/tls alert unexpected message', 20: 'ssl/tls alert bad record mac',
+  21: 'tlsv1 alert decryption failed', 22: 'tlsv1 alert record overflow',
+  30: 'ssl/tls alert decompression failure', 40: 'ssl/tls alert handshake failure',
+  41: 'ssl/tls alert no certificate', 42: 'ssl/tls alert bad certificate',
+  43: 'ssl/tls alert unsupported certificate', 44: 'ssl/tls alert certificate revoked',
+  45: 'ssl/tls alert certificate expired', 46: 'ssl/tls alert certificate unknown',
+  47: 'ssl/tls alert illegal parameter', 48: 'tlsv1 alert unknown ca', 49: 'tlsv1 alert access denied',
+  50: 'tlsv1 alert decode error', 51: 'tlsv1 alert decrypt error', 60: 'tlsv1 alert export restriction',
+  70: 'tlsv1 alert protocol version', 71: 'tlsv1 alert insufficient security', 80: 'tlsv1 alert internal error',
+  86: 'tlsv1 alert inappropriate fallback', 90: 'tlsv1 alert user cancelled', 100: 'tlsv1 alert no renegotiation',
+  109: 'tlsv13 alert missing extension', 110: 'tlsv1 unsupported extension',
+  111: 'tlsv1 certificate unobtainable', 112: 'tlsv1 unrecognized name',
+  113: 'tlsv1 bad certificate status response', 114: 'tlsv1 bad certificate hash value',
+  115: 'tlsv1 alert unknown psk identity', 116: 'tlsv13 alert certificate required',
+  120: 'tlsv1 alert no application protocol',
+};
+
 /**
  * A fatal alert the peer sent, as the error both transports report it — TLS
  * over TCP and DTLS alike: 'peer sent fatal alert: <name> (<code>)',
- * code ERR_TLS_ALERT_RECEIVED, err.alert the code. DTLS reported
+ * err.alert the code; err.code node:tls's for it (PEER_ALERT_REASON:
+ * ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED, …) and err.reason OpenSSL's
+ * text — ERR_TLS_ALERT_RECEIVED for one OpenSSL has no name for (ech_required).
+ * The code was ERR_TLS_ALERT_RECEIVED for all of them, so an application
+ * could not tell them apart by code as it does under node:tls. DTLS reported
  * 'DTLS alert: level=2 desc=121', no code, no name.
  */
 function peer_alert_error(desc) {
   const err = new Error('peer sent fatal alert: ' + (alert_name(desc) || 'alert') + ' (' + desc + ')');
-  err.code = 'ERR_TLS_ALERT_RECEIVED';
+  const reason = PEER_ALERT_REASON[desc];
+  err.code = reason ? 'ERR_SSL_' + reason.toUpperCase().replace(/ /g, '_') : 'ERR_TLS_ALERT_RECEIVED';
+  if (reason) err.reason = reason;
   err.alert = desc;
   return err;
 }

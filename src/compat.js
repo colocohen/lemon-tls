@@ -719,8 +719,20 @@ function addCompatMethods(socket) {
     return session.exportKeyingMaterial ? session.exportKeyingMaterial(length, label, context) : null;
   });
 
-  /** Node.js compat: setServername(name) */
+  /** Node.js compat: setServername(name). As in Node: a string, client
+   *  only, and it takes effect only before the ClientHello is built (the
+   *  session sends it on the tick after connect()). */
   def('setServername', function(name) {
+    if (typeof name !== 'string') {
+      let e = new TypeError('The "name" argument must be of type string. Received ' + (name === null ? 'null' : typeof name));
+      e.code = 'ERR_INVALID_ARG_TYPE';
+      throw e;
+    }
+    if (session.isServer) {
+      let e = new Error('Cannot issue SNI from a TLS server-side socket');
+      e.code = 'ERR_TLS_SNI_FROM_SERVER';
+      throw e;
+    }
     session.set_context({ local_sni: name });
   });
 

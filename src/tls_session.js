@@ -4060,11 +4060,13 @@ function TLSSession(options){
           // If async, the listener's callback ends up calling set_context via a helper below.
           let offeredId = message.session_id;
           let resolved = false;
+          let inEmit = true;
 
           let resumeCb = function(err, sessionData) {
             if (resolved) return;
             resolved = true;
             context.tls12_resume_pending = false;
+            let resumed = false;
 
             if (!err && sessionData) {
               // sessionData may be a structured state (user returned a decoded state)
@@ -4080,16 +4082,23 @@ function TLSSession(options){
                 // it knows, and drops anything else without a word.
                 context.resumed_ticket_data = state.app != null ? state.app : null;
                 restore_ticket_peer(state);
+                resumed = true;
                 set_context({
                   tls12_resume_state: state,
                 });
               }
             }
-            // If no state resolved → full handshake. Reactive loop continues once pending clears.
+            // No state → a full handshake. Answered inside the emit, the pass
+            // under way goes on to it; answered later, nothing ran the loop
+            // again, and the ServerHello held for this answer never went out —
+            // an asynchronous resumeSession (a store across the network, as
+            // node:tls allows) that missed hung the handshake.
+            if (!resumed && !inEmit) set_context({ run_loop: true });
           };
 
           context.tls12_resume_pending = true;
           ev.emit('resumeSession', offeredId, resumeCb);
+          inEmit = false;
 
           // If nobody listened (listenerCount === 0), immediately un-pend.
           if (ev.listenerCount('resumeSession') === 0) {
@@ -5442,8 +5451,13 @@ function TLSSession(options){
       // there from the start, before the server is configured and a version
       // chosen: the suite was picked a pass early, and a TLS 1.2 session
       // never resumed.
+      // A TLS 1.2 server still waiting for 'resumeSession' picks no suite yet:
+      // the session it may resume decides it. Picked meanwhile, the session
+      // that came later (an asynchronous answer) was never resumed — its
+      // suite and master secret are taken only in the pass the suite is.
       if (context.selected_cipher_suite == null && context.local_supported_cipher_suites.length > 0 && context.remote_supported_cipher_suites.length > 0 &&
-          (!context.isServer || pending('selected_version') != null)) {
+          (!context.isServer || pending('selected_version') != null) &&
+          !(context.isServer && context.tls12_resume_pending && wire.is_tls12_wire(pending('selected_version')))) {
         
         // If resuming TLS 1.2, force cipher to match stored state (if client still offers it)
         if (context.isServer && context.tls12_resume_state &&
@@ -5838,7 +5852,8 @@ function TLSSession(options){
         // X25519MLKEM768). Each parameter's failure is terminal on its own; one
         // undecided parameter must not mask another's impossibility.
         let pickedCipher = pending('selected_cipher_suite');
-        if (pickedCipher === null &&
+        // (None yet while a TLS 1.2 'resumeSession' answer is awaited: not one.)
+        if (pickedCipher === null && !(context.tls12_resume_pending && wire.is_tls12_wire(pickedVersion)) &&
             context.local_supported_cipher_suites.length > 0 &&
             context.remote_supported_cipher_suites.length > 0) {
           fatalAlert(wire.TLS_ALERT.HANDSHAKE_FAILURE,

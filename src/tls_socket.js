@@ -1308,6 +1308,13 @@ function TLSSocket(duplex, options){
             _appendChunk(chunk);
             parseRecordsAndDispatch();
         });
+        // ...whether or not its owner paused it. A server handed a socket it
+        // peeked at (once('data'), pause(), unshift(), handleConnection) got
+        // nothing more from it: a 'data' listener does not resume a stream
+        // paused by hand, and the handshake waited forever. node:tls reads
+        // the handle itself, so the pause never mattered there.
+        if (typeof context.transport.isPaused === 'function' && context.transport.isPaused() &&
+            typeof context.transport.resume === 'function') context.transport.resume();
         context.transport.on('error', function(err){ markTransportDead(); self.emit('error', err); });
         // The transport's end of data: the readable side ends too — as Node's
         // TLSSocket does on EOF, close_notify or not. Before the handshake is
